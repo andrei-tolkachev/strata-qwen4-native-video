@@ -1,0 +1,1409 @@
+diff --git a/engine/src/program/generate.cpp b/engine/src/program/generate.cpp
+index b3c1165..d6a963f 100644
+--- a/engine/src/program/generate.cpp
++++ b/engine/src/program/generate.cpp
+@@ -103,6 +103,7 @@
+ #include "strata/kernels/native_qsa_indexer.hpp"
+ #include "strata/kernels/native_rope.hpp"
+ #include "strata/kernels/mrope.hpp"
++#include "strata/core/video_prefill.hpp"
+ #include "strata/kernels/kv_q4.hpp"
+ #include "strata/kernels/kv_fp8.hpp"
+ #include "strata/kernels/qsa.hpp"
+@@ -16954,7 +16955,15 @@ int main(int argc, char** argv) {
+             }
+         }
+         g_gpu_pause_idle.idle(gpu_pause_now());   // AMD on Linux: the gap before the first request starts here (the start-up's own pauses are not a "between")
+-        std::printf("READY %lld stop hold holdb\n", (long long) o.max_context);   // "stop": this engine honours STOP; "hold": GEN hold=N:ID; "holdb": the --batch slots end at the hold too (BDONE hold)
++#if defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906) || defined(STRATA_GPU_METAL)
++        const bool native_video_records = false;  // V5 target is the NVIDIA GGUF build only
++#else
++        const bool native_video_records = o.vision && o.batch == 0 &&
++            std::strcmp(strata::core::kGeometryName, "q4_lite") == 0 &&
++            g.family == strata::ModelFamily::Qwen4Exp && g.n_embd == 2048 && n_vocab == 248320;
++#endif
++        std::printf("READY %lld stop hold holdb%s\n", (long long) o.max_context,
++                    native_video_records ? " native_video_records_v5" : "");   // "stop": this engine honours STOP; "hold": GEN hold=N:ID; "holdb": the --batch slots end at the hold too (BDONE hold)
+         std::fflush(stdout);
+         std::string line;
+         int64_t rounds = 0;
+@@ -17093,7 +17102,7 @@ int main(int argc, char** argv) {
+         // or more strata-vision records (int32 'SVE1', n, nx, ny, n_embd, then n x n_embd floats) in prompt order;
+         // each image's rows go to its run of <|image_pad|> tokens, whose M-RoPE positions are mtmd's: t = p,
+         // h = p + y, w = p + x, and the text after the image continues at p + max(nx, ny).
+-        constexpr int64_t kImagePad = 248056;   // qwen4exp.ple.image_token_id: the PLE hash reads it for image cells
++        constexpr int64_t kVideoPad = strata::core::video_prefill::video_pad; // PLE sees the actual video token, not image_pad
+         bool mrope_identity = true;
+         std::vector<float> img_rows;
+         std::vector<const float*> row_ptr;
+@@ -19621,6 +19630,7 @@ int main(int argc, char** argv) {
+                 continue;
+             }
+             req_imgs.clear();
++            sp.embd_rows = nullptr;
+             if (geni && !o.vision) { std::printf("ERR this engine was started without --vision\n"); continue; }
+             // #6493: validate prompt + max_new before writing mrope_host (overflow-safe).
+             if (n < 0 || max_new < 0 || o.max_context < 8 || n > o.max_context - 8 || max_new > o.max_context - 8 - n) {
+@@ -19628,106 +19638,73 @@ int main(int argc, char** argv) {
+                             (long long) max_new, (long long) o.max_context);
+                 continue;
+             }
++            bool bad = false;
++            for (int64_t t : ids) bad = bad || t < 0 || t >= n_vocab;
++            if (bad) { std::printf("ERR a token id is outside the vocabulary\n"); continue; }
++            const bool q4_video_pad = std::strcmp(strata::core::kGeometryName, "q4_lite") == 0 &&
++                std::find(ids.begin(), ids.end(), kVideoPad) != ids.end();
++            if (q4_video_pad && (!geni || !native_video_records || bgen_rewritten)) {
++                std::printf("ERR native video requires a solo GENI request on the Qwen4 GGUF vision engine\n");
++                continue;
++            }
+             if (geni || !mrope_identity) {
+-                // positions for every cell this request can reach; the identity again for a text request
+-                std::string ve;
+-                row_ptr.assign((size_t) n, nullptr);
++                // Validate into temporary host buffers before changing resident RoPE/KV.
++                // In particular a rejected video must not poison the next text/image request.
+                 const int64_t cells = (int64_t) mrope_host.size() / 3;
+-                if (n > cells) {
++                if (n >= cells) {
+                     std::printf("ERR prompt (%lld tokens) exceeds position table (%lld)\n", (long long) n, (long long) cells);
+                     continue;
+                 }
+-                auto put = [&](int64_t c, int64_t t, int64_t h, int64_t w) {
+-                    mrope_host[(size_t) c * 3] = (int32_t) t;
+-                    mrope_host[(size_t) c * 3 + 1] = (int32_t) h;
+-                    mrope_host[(size_t) c * 3 + 2] = (int32_t) w;
+-                };
+-                if (!geni) {
+-                    for (int64_t c = 0; c < cells; ++c) put(c, c, c, c);
+-                } else {
+-                    struct Img { int64_t n, nx, ny; size_t off; };
+-                    std::vector<Img> imgs;
+-                    img_rows.clear();
+-                    std::FILE* f = std::fopen(emb_path.c_str(), "rb");
+-                    if (!f) ve = "cannot open " + emb_path;
+-                    while (f && ve.empty()) {
+-                        int32_t hdr[5];
+-                        const size_t got = std::fread(hdr, sizeof(int32_t), 5, f);
+-                        if (got == 0) break;
+-                        if (got != 5 || hdr[0] != 0x31455653 || hdr[1] < 1 || hdr[2] < 1 || hdr[3] < 1 ||
+-                            (int64_t) hdr[2] * hdr[3] != hdr[1] || hdr[4] != (int32_t) g.n_embd) {
+-                            ve = "bad embeddings file (expected strata-vision records of width " +
+-                                 std::to_string((long long) g.n_embd) + ")";
+-                            break;
+-                        }
+-                        const size_t off = img_rows.size(), cnt = (size_t) hdr[1] * (size_t) hdr[4];
+-                        img_rows.resize(off + cnt);
+-                        if (std::fread(img_rows.data() + off, sizeof(float), cnt, f) != cnt) { ve = "short embeddings file"; break; }
+-                        imgs.push_back({hdr[1], hdr[2], hdr[3], off});
++                if (geni) {
++                    // Old rows are request-local; release them before loading a new potentially large clip.
++                    row_ptr.clear();
++                    std::vector<float>().swap(img_rows);
++                    strata::core::video_prefill::Prompt visual;
++                    std::string ve;
++                    if (!strata::core::video_prefill::load(emb_path, ids, cells, g.n_embd, native_video_records, visual, ve)) {
++                        std::printf("ERR %s\n", ve.c_str());
++                        std::fflush(stdout);
++                        continue;
+                     }
+-                    if (f) std::fclose(f);
+-                    int64_t p = 0, i = 0;
+-                    size_t k = 0;
+-                    while (ve.empty() && i < n) {
+-                        if (ids[(size_t) i] != kImagePad) { put(i, p, p, p); ++p; ++i; continue; }
+-                        if (k >= imgs.size()) { ve = "the prompt has more images than the embeddings file"; break; }
+-                        const Img& im = imgs[k++];
+-                        {   // what the conversation cache compares: a picture is its grid and its embeddings
+-                            const int64_t grid[3] = {im.n, im.nx, im.ny};
+-                            uint64_t h = fnv1a(grid, sizeof grid);
+-                            if (req_img_keys.size() == imgs.size())   // #2228: the server's key for picture k
+-                                h = fnv1a(&req_img_keys[k - 1], sizeof(uint64_t), h);
+-                            else
+-                                h = fnv1a(img_rows.data() + im.off, (size_t) im.n * (size_t) g.n_embd * sizeof(float), h);
+-                            req_imgs.push_back({i, h});
+-                        }
+-                        for (int64_t j = 0; j < im.n && ve.empty(); ++j)
+-                            if (i + j >= n || ids[(size_t) (i + j)] != kImagePad)
+-                                ve = "image " + std::to_string(k) + " has " + std::to_string((long long) im.n) +
+-                                     " rows but fewer <|image_pad|> tokens";
+-                        for (int64_t j = 0; j < im.n && ve.empty(); ++j) {
+-                            const int64_t y = j / im.nx, x = j % im.nx;
+-                            put(i + j, p, p + y, p + x);
+-                            row_ptr[(size_t) (i + j)] = img_rows.data() + im.off + (size_t) j * (size_t) g.n_embd;
+-                        }
+-                        i += im.n;
+-                        p += std::max(im.nx, im.ny);
++                    // Video records always use hashes of the actual rows and a modality tag.
++                    // Caller-supplied image cache keys are accepted only for image-only requests.
++                    for (size_t k = 0; k < visual.records.size(); ++k) {
++                        const auto& im = visual.records[k];
++                        const int64_t grid[3] = {im.n, im.nx, im.ny};
++                        uint64_t h = fnv1a(grid, sizeof grid);
++                        if (im.video()) h = fnv1a(&im.magic, sizeof im.magic, h);
++                        if (!visual.has_video && req_img_keys.size() == visual.records.size())
++                            h = fnv1a(&req_img_keys[k], sizeof(uint64_t), h);
++                        else
++                            h = fnv1a(visual.rows.data() + im.off, (size_t) im.n * (size_t) g.n_embd * sizeof(float), h);
++                        req_imgs.push_back({im.start, h});
+                     }
+-                    if (ve.empty() && k != imgs.size()) ve = "the embeddings file has more images than the prompt";
+-                    if (ve.empty() && n > 0 && ids[(size_t) (n - 1)] == kImagePad) ve = "the prompt cannot end in an image";
+-                    for (int64_t c = n; ve.empty() && c < cells; ++c) put(c, p + (c - n), p + (c - n), p + (c - n));
++                    // PLE, attention and KV still use ids/cell indices unchanged;
++                    // the row pointers override only the input embedding gather.
++                    img_rows = std::move(visual.rows);
++                    row_ptr.assign((size_t) n, nullptr);
++                    for (size_t i = 0; i < (size_t) n; ++i)
++                        if (visual.offsets[i] != strata::core::video_prefill::no_row)
++                            row_ptr[i] = img_rows.data() + visual.offsets[i];
++                    mrope_host.swap(visual.positions);
++                } else {
++                    for (int64_t c = 0; c < cells; ++c)
++                        mrope_host[(size_t)c*3] = mrope_host[(size_t)c*3+1] = mrope_host[(size_t)c*3+2] = (int32_t)c;
+                 }
+                 tr("positions built", (long long) img_rows.size());
+-                cudaDeviceSynchronize();
++                if (cudaDeviceSynchronize() != cudaSuccess) { std::printf("ERR visual device sync failed\n"); return 1; }
+                 tr("device idle");
+-                // CUDA0's table and, with a layer split, every later stage's (each device reads its own)
+-                auto upload_mrope = [&]() -> bool {
+-                    bool ok = cudaMemcpy(d_mrope, mrope_host.data(), mrope_host.size() * sizeof(int32_t),
+-                                         cudaMemcpyHostToDevice) == cudaSuccess;
+-                    for (auto& st : stages) {
+-                        const strata::core::OnDevice on(st->dev);
+-                        cudaDeviceSynchronize();
+-                        ok = ok && cudaMemcpy(st->mrope, mrope_host.data(), mrope_host.size() * sizeof(int32_t),
+-                                              cudaMemcpyHostToDevice) == cudaSuccess;
+-                    }
+-                    return ok;
+-                };
+-                if (ve.empty() && !upload_mrope()) ve = "the image position upload failed";
+-                if (!ve.empty()) {
+-                    // leave the table as the identity so the next text request is untouched
+-                    for (int64_t c = 0; c < cells; ++c) put(c, c, c, c);
+-                    upload_mrope();
+-                    mrope_identity = true;
+-                    std::printf("ERR %s\n", ve.c_str());
+-                    std::fflush(stdout);
+-                    continue;
++                // A failed/partial upload cannot safely retain any live session.
++                bool ok = cudaMemcpy(d_mrope, mrope_host.data(), mrope_host.size()*sizeof(int32_t), cudaMemcpyHostToDevice) == cudaSuccess;
++                for (auto& st : stages) {
++                    const strata::core::OnDevice on(st->dev);
++                    ok = ok && cudaDeviceSynchronize() == cudaSuccess &&
++                        cudaMemcpy(st->mrope, mrope_host.data(), mrope_host.size()*sizeof(int32_t), cudaMemcpyHostToDevice) == cudaSuccess;
+                 }
++                if (!ok) { std::printf("ERR visual position upload failed\n"); return 1; }
+                 mrope_identity = !geni;
+             }
+             sp.embd_rows = geni ? row_ptr.data() : nullptr;
+-            bool bad = false;
+-            for (int64_t t : ids) bad = bad || t < 0 || t >= n_vocab;
+-            if (bad) { std::printf("ERR a token id is outside the vocabulary\n"); continue; }
+             std::array<int64_t, 3> remote_before{};
+             std::array<int64_t, 3> launches_before{};
+             std::array<uint64_t, 3> compact_before{}, full_before{};
+diff --git a/terminal/serve/frontend.py b/terminal/serve/frontend.py
+index 16365ec..aeb5e32 100644
+--- a/terminal/serve/frontend.py
++++ b/terminal/serve/frontend.py
+@@ -30,6 +30,9 @@ import jinja2
+ import jinja2.ext
+ from jinja2.sandbox import ImmutableSandboxedEnvironment
+
++from serve.video_contract import VIDEO_PARTS, VIDEO_UNAVAILABLE
++from serve.video_runtime import normalize_video_part
++
+ LOGGER = logging.getLogger(__name__)
+
+
+@@ -301,10 +304,11 @@ def _image_source(part: dict) -> str:
+     return url or ""
+
+
+-def _parts_of(content):
++def _parts_of(content, *, allow_video=False):
+     """Message content for the template: a string when there is no image (unchanged behaviour), otherwise the
+     template's list form - text items and image items, in order - whose image items carry their source."""
+-    if not _has_image(content):
++    if not _has_image(content) and not (allow_video and isinstance(content, list) and any(
++            isinstance(p, dict) and p.get("type") in VIDEO_PARTS for p in content)):
+         return _text_of(content)
+     items = []
+     for part in content:
+@@ -312,6 +316,8 @@ def _parts_of(content):
+             continue
+         if part.get("type") in IMAGE_PARTS:
+             items.append({"type": "image", "source": _image_source(part)})
++        elif allow_video and part.get("type") in VIDEO_PARTS:
++            items.append(normalize_video_part(part))
+         elif part.get("type") in TEXT_PARTS and "text" in part:
+             items.append({"type": "text", "text": part.get("text", "")})
+     return items
+@@ -325,7 +331,7 @@ ANTHROPIC_BLOCKS = ("text",) + IMAGE_PARTS + ("thinking", "tool_use", "tool_resu
+                                                "tool_addition")
+
+
+-def _check_parts(content, path: str, kinds):
++def _check_parts(content, path: str, kinds, *, allow_video=False):
+     """A request's content parts (on chat) or content blocks (on messages), looked at while the request is converted.
+     A part whose type this server does not read (a file, audio, a document, Anthropic's tool_reference,
+     search_result, server_tool_use / web_search_tool_result blocks, ...) is left out of the prompt exactly as it always
+@@ -344,6 +350,11 @@ def _check_parts(content, path: str, kinds):
+         if not isinstance(part, dict):
+             continue
+         kind = part.get("type")
++        if kind in VIDEO_PARTS:
++            if not allow_video:
++                raise ValueError(f"{path}[{j}].type: {VIDEO_UNAVAILABLE}")
++            normalize_video_part(part)  # validate before rendering, no media I/O
++            continue
+         if kind in TEXT_PARTS and "text" in part and not isinstance(part["text"], str):
+             raise ValueError(f"{path}[{j}].text must be a string")
+         if kind == "refusal":
+@@ -739,7 +750,7 @@ def _order_chat_tool_results(messages: list[dict]) -> None:
+             call.pop("_call_id", None)
+
+
+-def openai_to_messages(req: dict) -> tuple[list[dict], list[dict] | None, dict]:
++def openai_to_messages(req: dict, *, allow_video=False) -> tuple[list[dict], list[dict] | None, dict]:
+     """OpenAI Chat Completions -> (template messages, template tools, template kwargs)."""
+     messages = []
+     for i, m in enumerate(_object_list(req.get("messages"), "messages")):
+@@ -748,9 +759,10 @@ def openai_to_messages(req: dict) -> tuple[list[dict], list[dict] | None, dict]:
+             role = "system"
+         # an image is read in a user, tool or assistant message; the system prompt takes text only, as _text_of reads
+         images = role in ("user", "tool", "assistant")
++        video = allow_video and role == "user"
+         content = _check_parts(m.get("content"), f"messages[{i}].content",
+-                               TEXT_PARTS + IMAGE_PARTS if images else TEXT_PARTS)
+-        out = {"role": role, "content": _parts_of(content) if images else _text_of(content)}
++                               TEXT_PARTS + IMAGE_PARTS if images else TEXT_PARTS, allow_video=video)
++        out = {"role": role, "content": _parts_of(content, allow_video=video) if images else _text_of(content)}
+         if role == "tool":
+             out["_call_id"] = m.get("tool_call_id")
+         if m.get("reasoning_content"):
+diff --git a/terminal/serve/responses.py b/terminal/serve/responses.py
+index e648d41..1bb3f40 100644
+--- a/terminal/serve/responses.py
++++ b/terminal/serve/responses.py
+@@ -33,6 +33,8 @@ import uuid
+
+ from serve.frontend import Event, _late_system_to_user, _name_tool_results, _parts_of, cut_arguments, declared_parameters, effort_kwargs
+
++from serve.video_contract import VIDEO_PARTS, VIDEO_UNAVAILABLE, VideoError
++
+ ENCRYPTED_PREFIX = "strata.r1:"                   # our own reasoning replay strings; others' are ignored
+ HOSTED_TOOLS = ("web_search", "web_search_preview", "file_search", "computer_use_preview", "computer_use",
+                 "code_interpreter", "image_generation", "local_shell", "mcp", "tool_search")
+@@ -60,7 +62,7 @@ def new_id(prefix: str) -> str:
+
+
+ # ------------------------------------------------------------------------------------------------ request -> chat
+-def _content(content, param):
++def _content(content, param, *, allow_video=False):
+     """A message's (or a tool output's) content -> the template's form: a string, or text and image parts."""
+     if content is None:
+         return ""
+@@ -80,6 +82,10 @@ def _content(content, param):
+             parts.append({"type": "text", "text": part.get("text") or ""})
+         elif kind == "refusal":
+             parts.append({"type": "text", "text": part.get("refusal") or ""})
++        elif kind in VIDEO_PARTS:
++            if not allow_video:
++                raise ResponsesError(VIDEO_UNAVAILABLE, f"{param}[{j}].type", "native_video_unavailable")
++            parts.append(part)
+         elif kind in ("input_image", "image_url"):
+             if not part.get("image_url"):
+                 raise ResponsesError("only images given as image_url (a data: or http(s) URL) are supported; "
+@@ -88,7 +94,10 @@ def _content(content, param):
+         else:
+             raise ResponsesError(f"content parts of type {kind!r} are not supported (text and images are)",
+                                  f"{param}[{j}].type", "unsupported_parameter")
+-    return _parts_of(parts)
++    try:
++        return _parts_of(parts, allow_video=allow_video)
++    except VideoError as e:
++        raise ResponsesError(str(e), param, e.code) from None
+
+
+ def _reasoning_text(item, param) -> str:
+@@ -187,7 +196,7 @@ def _agent_message(item, param) -> str:
+     return f"Message from {author} to {recipient}:\n{body}"
+
+
+-def input_messages(req: dict) -> list[dict]:
++def input_messages(req: dict, *, allow_video=False) -> list[dict]:
+     """`instructions` + `input` -> the chat template's messages."""
+     messages = []
+     instructions = req.get("instructions")
+@@ -235,7 +244,7 @@ def input_messages(req: dict) -> list[dict]:
+             role = item.get("role")
+             if role not in ("user", "assistant", "system", "developer"):
+                 raise ResponsesError(f"unknown message role {role!r}", param + ".role")
+-            content = _content(item.get("content"), param + ".content")
++            content = _content(item.get("content"), param + ".content", allow_video=allow_video and role == "user")
+             if role == "assistant":
+                 turn(content if isinstance(content, str) else "".join(
+                     p.get("text", "") for p in content if p.get("type") == "text"))
+@@ -523,6 +532,14 @@ def thread_title_events(req: dict, model: str):
+     """
+     if (_turn_body(req) or {}).get("thread_source") != "thread_title":
+         return None
++    # A title-only shortcut is never allowed to swallow a video attachment.
++    def has_part(value):
++        if isinstance(value, list):
++            return any(has_part(x) for x in value)
++        return isinstance(value, dict) and (value.get("type") in VIDEO_PARTS or
++            any(has_part(value.get(k)) for k in ("content", "output")))
++    if has_part(req.get("input")) or has_part(req.get("instructions")):
++        return None
+     check_request(req)
+     text = json.dumps({"title": _title_text(req)}, ensure_ascii=False)
+     asm = Assembler(req, model, 0, {}, False, json_mode=False)
+@@ -865,6 +882,8 @@ class Assembler:
+             self.response["strata_rejected_tool_calls"] = done["rejected_tool_calls"]
+         if done.get("unread_tool_markup"):
+             self.response["strata_unread_tool_markup"] = done["unread_tool_markup"]
++        if done.get("video_adaptive"):
++            self.response["strata_video"] = done["video_adaptive"]
+         if length:
+             self.response["status"] = "incomplete"
+             self.response["incomplete_details"] = {"reason": "max_output_tokens"}
+diff --git a/terminal/serve/server.py b/terminal/serve/server.py
+index d310eb5..5c5e8a1 100644
+--- a/terminal/serve/server.py
++++ b/terminal/serve/server.py
+@@ -344,6 +344,9 @@ from serve import ling32_kind  # noqa: E402
+ from serve import ling32_dialect  # noqa: E402
+ from serve import qwen4_kind  # noqa: E402
+ from serve import qwen4_dialect  # noqa: E402
++from serve.video_runtime import NativeVideoRuntime, has_video
++from serve.video_adaptive import AdaptiveController, eligible as video_adaptive_eligible, validate_names as validate_video_tool_names, run_adaptive
++from serve.video_contract import VideoError, VIDEO_UNAVAILABLE
+ from serve.webfiles import subtree_file as web_subtree_file  # noqa: E402
+ from strata_control import engine_component  # noqa: E402
+ from strata_control import tls  # noqa: E402
+@@ -901,6 +904,7 @@ class StrataEngine:
+         self.can_stop = False           # the engine honours a STOP line mid-request (READY <ctx> stop)
+         self.can_hold = False            # the engine takes GEN hold=N:ID (READY <ctx> ... hold)
+         self.can_hold_batch = False      # ... and its --batch slots end at the hold too, BDONE hold (READY ... holdb)
++        self.native_video_records_v5 = False  # private GENI wire capability, not public video support
+         self.last = {}
+         self.info = {}                   # INFO key=value facts (engine 0.1.8+): kv, expert slots, ... (Monitor tab)
+         self.terminal_stages: list[dict] = []  # final layer ranges from this engine start's bounded stderr log
+@@ -988,6 +992,7 @@ class StrataEngine:
+                 self.can_stop = "stop" in f[2:]
+                 self.can_hold = "hold" in f[2:]
+                 self.can_hold_batch = "holdb" in f[2:]
++                self.native_video_records_v5 = "native_video_records_v5" in f[2:]
+                 break
+         loading.set()
+         if self.max_context <= 0:
+@@ -4604,7 +4609,8 @@ class Service:
+         self.keep_awake = None                        # #1727 (opt-in): serve.keepawake.KeepAwake, the config's "prevent_sleep"
+         self.fifo = threading.Lock()
+         self.slot_save_path = None                    # --slot-save-path: /slots/0?action=save|restore (off when None)
+-        self.embeddings = threading.local()           # the current request's image embeddings file (GENI)
++        self.embeddings = threading.local()           # the current request's image/video embeddings file (GENI)
++        self.native_video_runtime = None             # explicit operator opt-in; no capability from an image reader alone
+         self.api_key = ""                              # when set, /v1/* needs it (Bearer or x-api-key)
+         self.key_limits = None                         # #5004 (the config's "api_keys"): KeyLimits when some keys
+                                                        # carry their own limits; None = one shared pool, nothing counted
+@@ -5053,6 +5059,16 @@ class Service:
+             return True
+         return bool((self.hy4 or self.inkling or getattr(self, "ling32", False)) and (getattr(self.engine, "info", None) or {}).get("images") == 1)
+
++    def has_native_video(self) -> bool:
++        runtime = getattr(self, "native_video_runtime", None)
++        if runtime is None or not self.loaded() or getattr(self.engine, "max_context", 0) <= 0:
++            return False
++        try:
++            runtime.require_engine(self)
++            return True
++        except VideoError:
++            return False
++
+     def inkling_default_budget(self, effort) -> int:
+         """Inkling's default thinking budget at a level: STRATA_INKLING_THINKING_BUDGET (or the config's inkling_thinking_budget) names one number
+         for every level (0: none); else the level's own (INKLING_BUDGET_BY_EFFORT)."""
+@@ -5901,6 +5917,9 @@ class Service:
+                             "requested": getattr(self, "requested_slots", max(1, int(getattr(self.engine, "batch", 0) or 0)))},
+             "dialects": ["/v1/chat/completions", "/v1/messages", "/v1/responses"],
+             "vision": {"enabled": images, "available": images, "error": None},
++            **({"video": {"enabled": True, "available": self.has_native_video(),
++                          "mode": "native_sve5", "adaptive": self.native_video_runtime.adaptive.enabled and self.has_native_video()}}
++               if self.native_video_runtime is not None else {}),
+             "image_generation": self.images.status() if self.images is not None else {"enabled": False},
+             "activity": {"requests": totals["requests"] + running,
+                          "in_flight": running + int(s.get("queued") or 0),
+@@ -6034,6 +6053,16 @@ class Service:
+         prompt; with thinking, Service.run writes it once the thinking is over."""
+         # `cancel` (#1999): set when the client hangs up; the downloads, the wait for the turn and the encodes stop
+         # between pictures and raise ClientGone
++        native_video = has_video(messages)
++        if getattr(self.embeddings, "video", None) is not None:
++            self.drop_embeddings()
++        if native_video:
++            runtime = getattr(self, "native_video_runtime", None)
++            if runtime is None:
++                raise VideoError("native_video_unavailable", "native video is not configured")
++            runtime.require_engine(self)
++            if isinstance(req, dict) and req.get("strata_mcp"):
++                raise VideoError("native_video_unavailable", "native video with the server MCP loop is not supported in V6")
+         # Cached tool images are references in browser history, never arbitrary file paths or huge base64 strings.
+         for message in messages:
+             for part in message.get("content", []) if isinstance(message.get("content"), list) else []:
+@@ -6055,11 +6084,43 @@ class Service:
+         if getattr(self, "ling32", False):   # the thinking switch is always explicit (the template's own default is ON): the request's, else the config's `thinking`
+             kwargs = {**kwargs, "enable_thinking": ling32_dialect.wants_thinking(kwargs)}
+         fetched = self._note_unreadable_tool_images(messages, cancel)
++        controller = None
++        if native_video and runtime.adaptive.enabled:
++            # Reserve the names even when client policy disables the internal
++            # loop. A client tool or historical call cannot impersonate it.
++            validate_video_tool_names(tools,messages)
++            # A short, explicitly requested reply does not have room for a
++            # separate adaptive tool round and the configured final reserve.
++            adaptive_output=max_new if max_new is not None and max_new>0 else runtime.output_reserve
++            if adaptive_output>runtime.adaptive.final_reserve and video_adaptive_eligible(runtime.adaptive,req,force):
++                controller=AdaptiveController(runtime.adaptive,messages,tools,kwargs)
++                messages,tools=controller.messages,controller.schemas
+         ids = encoded_ids = self.encode_prompt(messages, tools, kwargs)
+         if force and (not thinking_enabled(kwargs) or self.inkling):   # Inkling: the call opens the reply (no thinking pass to wait for)
+             ids = ids + self.tok.encode(force, parse_special=True)
+         self.embeddings.path = None
+         self.embeddings.keys = None
++        if native_video:
++            # V6 reuses the normal token renderer and normal run()/GENI path.
++            # No SVE1 substitution, prompt truncation or shared-prefix pinning.
++            if isinstance(req, dict) and req.get("strata_prefix") is not None:
++                req["strata_prefix"] = self.resolve_prefix(req["strata_prefix"], messages, tools, kwargs, ids, True)
++            def fetch_image(src, fetched):
++                if cancel is not None and cancel.is_set():
++                    raise ClientGone()
++                if self.offline and src.startswith(("http://", "https://")):
++                    raise ValueError("offline mode cannot download an image URL")
++                return fetched[src] if src in fetched else Vision.download(src) if src.startswith(("http://", "https://")) else src
++            try:
++                video, max_new = runtime.prepare(self, messages, ids, max_new, cancel, fetched, fetch_image=fetch_image,controller=controller,
++                                                 **({"context_limit": req["strata_video_context_limit"]} if isinstance(req,dict) and "strata_video_context_limit" in req else {}))
++            except VideoError as e:
++                if e.code == "video_cancelled" and cancel is not None and cancel.is_set():
++                    raise ClientGone() from None
++                raise
++            self.embeddings.video = video
++            self.embeddings.path = video.prefill.path
++            return list(video.prefill.ids), thinking_enabled(kwargs), max_new
+         images = images_of(messages)
+         had_images = bool(images)
+         self.embeddings.hy4 = self._drop_hy4_images(getattr(self.embeddings, "hy4", None))
+@@ -6338,8 +6399,14 @@ class Service:
+         ends): a request can end before its answer starts - its client gone, anything raised after prepare() - and
+         then nothing else would.  The handler calls this when a request is done."""
+         path, self.embeddings.path = getattr(self.embeddings, "path", None), None
+-        if path is not None:
+-            Path(path).unlink(missing_ok=True)
++        video, self.embeddings.video = getattr(self.embeddings, "video", None), None
++        try:
++            if path is not None:
++                Path(path).unlink(missing_ok=True)
++        finally:
++            if video is not None:
++                video.close()
++        self.embeddings.keys = None
+         self.embeddings.hy4 = self._drop_hy4_images(getattr(self.embeddings, "hy4", None))
+         self.embeddings.inkling = self._drop_hy4_images(getattr(self.embeddings, "inkling", None))
+
+@@ -6409,12 +6476,30 @@ class Service:
+                 gate.acquire(getattr(cancel, "_strata_key", None), cancel=cancel,
+                              deadline=None if self.queue_timeout_s is None else time.monotonic() + self.queue_timeout_s)
+                 counted = True
+-            yield from self._run(ids, thinking, tools, max_new, sampling, cancel, force, declared_only, deferred)
++            video = getattr(self.embeddings,"video",None)
++            controller = getattr(video,"controller",None)
++            if controller is not None:
++                # Keep API admission and keep-awake for the WHOLE request, not
++                # per internal turn. The native _run owns FIFO and GENI files.
++                try:
++                    yield from run_adaptive(self,controller,ids,thinking,tools,max_new,sampling,cancel,deferred)
++                except VideoError as e:
++                    if e.code=="video_cancelled" and cancel.is_set():
++                        raise ClientGone() from None
++                    raise
++            else:
++                yield from self._run(ids, thinking, tools, max_new, sampling, cancel, force, declared_only, deferred)
+         finally:
+-            if counted:
+-                gate.release(getattr(cancel, "_strata_key", None))
+-            if ka is not None:
+-                ka.release()
++            try:
++                # Includes early key/queue rejection, partial generator consumption,
++                # STOP and normal completion. HTTP handler has an idempotent fallback.
++                if getattr(self.embeddings, "video", None) is not None:
++                    self.drop_embeddings()
++            finally:
++                if counted:
++                    gate.release(getattr(cancel, "_strata_key", None))
++                if ka is not None:
++                    ka.release()
+
+     def validate_loop_request(self, req: dict) -> None:
+         """Check per-request ``loop_passes`` against the loaded engine's ``INFO loop_passes`` before sending a request."""
+@@ -6550,6 +6635,12 @@ class Service:
+         admission_rejected = False                      # #3040: the engine's batch slots refused it before it read anything
+         emb, self.embeddings.path = getattr(self.embeddings, "path", None), None   # this run's to delete now
+         img_keys, self.embeddings.keys = getattr(self.embeddings, "keys", None), None
++        native_video = getattr(self.embeddings, "video", None)
++        if native_video is not None:
++            # V5 keys are based on typed record content, not client-supplied keys.
++            sampling = {k: v for k, v in (sampling or {}).items() if k not in ("strata_img_keys", "strata_prefix", "strata_hy4_images", "strata_inkling_images")}
++            if not emb or Path(emb) != native_video.prefill.path:
++                raise VideoError("invalid_video_prompt", "missing request-owned video prefill")
+         if emb and img_keys:
+             sampling = {**(sampling or {}), "strata_img_keys": img_keys}   # #2228: sent beside the embeddings file
+         hy4_images = getattr(self.embeddings, "hy4", None)                 # Hy4-Flash: the picture files of this request (kept until drop_embeddings)
+@@ -6644,6 +6735,12 @@ class Service:
+                     elif not (self.loaded() and not self._vision_down()):
+                         with self._inference_fifo(deadline, cancel):
+                             self.ensure_loaded()
++                    if native_video is not None:
++                        # A crash/idle reload between prepare and run must not send SVE5
++                        # to a different binary or a shorter context. Hold FIFO here.
++                        self.native_video_runtime.require_engine(self)
++                        if len(ids)+max_new+CTX_SLACK > self.engine.max_context:
++                            raise VideoError("video_context_limit", "engine context changed before video generation")
+                     with self.status_lock:
+                         if par:
+                             self.status["queued"] -= 1
+@@ -7468,6 +7565,8 @@ def openai_chunks(svc: Service, req: dict, ids, thinking, tools, max_new, cancel
+                 last["strata_rejected_tool_calls"] = x["rejected_tool_calls"]     # #3796: only when a call was refused as undeclared
+             if x.get("unread_tool_markup"):
+                 last["strata_unread_tool_markup"] = x["unread_tool_markup"]
++            if x.get("video_adaptive"):
++                last["strata_video"] = x["video_adaptive"]
+             yield last
+     if not answered_done and not cancel.is_set():
+         # Every admitted request ends with a "done" event that carries its finish reason. A run that simply stopped (a 200 with one chunk and no
+@@ -8281,7 +8380,8 @@ def make_handler(svc: Service):
+                              "max_model_len": ctx, "context_length": ctx, "max_context_length": ctx,
+                              "limit": {"context": ctx, "output": cap},
+                              "meta": {"n_ctx": ctx, "llamaswap": {"max_output_tokens": cap}},
+-                             "architecture": {"input_modalities": ["text", "image"] if svc.has_vision() else ["text"],
++                             "architecture": {"input_modalities": (["text", "image"] if svc.has_vision() else ["text"]) +
++                                              (["video"] if svc.has_native_video() else []),
+                                               "output_modalities": ["text"]}}
+                     if not loaded and (svc.idle_unload_s or getattr(svc.engine, "unloaded", False)):
+                         model["status"] = {"value": "unloaded"}   # like llama-server's router: listed, loads on use
+@@ -8489,6 +8589,10 @@ def make_handler(svc: Service):
+                 print(f"[strata] 503: {e}", flush=True)
+                 self._json(503, responses_error_body(str(e), "server_error") if path == "/v1/responses"
+                            else {"error": {"type": "server_error", "message": str(e)}})
++            except VideoError as e:
++                error = responses_error_body(str(e), code=e.code) if path == "/v1/responses" else {
++                    "error": {"type": "invalid_request_error", "message": str(e), "code": e.code}}
++                self._json(400, error)
+             except ValueError as e:
+                 print(f"[strata] 400 invalid request: {e}", flush=True)
+                 if path == "/v1/responses":
+@@ -8607,7 +8711,8 @@ def make_handler(svc: Service):
+                      "total_slots": max(1, int(getattr(svc.engine, "batch", 0) or 0)),   # #1004: the batch slots
+                      "model_alias": svc.model, "chat_template": svc.template.source,
+                      "chat_template_caps": svc.template.caps,
+-                     "modalities": {"vision": svc.has_vision()}, "models_autoload": hasattr(svc.engine, "restart"),
++                     "modalities": {"vision": svc.has_vision(), **({"video": True, "adaptive_video": svc.native_video_runtime.adaptive.enabled} if svc.has_native_video() else {})},
++                     "models_autoload": hasattr(svc.engine, "restart"),
+                      "is_sleeping": not svc.loaded()}
+             if getattr(svc.engine, "model_path", None):
+                 props["model_path"] = svc.engine.model_path
+@@ -8715,6 +8820,8 @@ def make_handler(svc: Service):
+             in (["*"]: every page) could name any file and, CORS allowing, read what the model says about it.  data:
+             and http(s) images are the page's own to send; files come from Strata's own page, a trusted origin or a
+             client that is no browser.  ValueError (a 400)."""
++            if self._foreign_origin() and has_video(messages):
++                raise VideoError("invalid_video_source", "a foreign web page cannot read staged video files")
+             if self._foreign_origin() and any(not src.startswith(("data:", "http://", "https://"))
+                                               for src in images_of(messages)):
+                 raise ValueError("a web page of another origin cannot have a file on this computer read as an "
+@@ -8850,9 +8957,11 @@ def make_handler(svc: Service):
+         def _openai(self, req):
+             req = svc.with_shared(req, "openai")
+             bias_api.normalize(req.get("logit_bias"), len(getattr(svc.tok, "tokens", ())) or None)
+-            messages, tools, kw = openai_to_messages(req)
++            messages, tools, kw = openai_to_messages(req, allow_video=svc.native_video_runtime is not None)
+             require_messages(messages)                # an empty conversation is a 400, as OpenAI answers it, not a reply to nothing
+             self._no_local_images(messages)
++            if has_video(messages) and req.get("strata_mcp"):
++                raise VideoError("native_video_unavailable", "native video with the server MCP loop is not supported in V6")
+             if tool_choice_of(req.get("tool_choice"))[0] == "none":   # as the Responses route: no tools are offered
+                 tools = None
+             force = svc.force_text(forced_call(req.get("tool_choice"), tools))      # a bad value is a 400 before anything is sent
+@@ -9112,12 +9221,20 @@ def make_handler(svc: Service):
+
+         def _responses_prepare(self, req, cancel=None):
+             responses_api.check_request(req)
+-            messages = responses_api.input_messages(req)
++            messages = responses_api.input_messages(req, allow_video=svc.native_video_runtime is not None)
+             tools, names, skipped = responses_api.request_tools(req)
++            if has_video(messages) and svc.native_video_runtime.adaptive.enabled:
++                try:
++                    found, _ = responses_api.client_found_tools(req)
++                    validate_video_tool_names([*(tools or []),*found],messages)
++                except VideoError as e:
++                    raise ResponsesError(str(e),"tools",e.code) from None
+             force = svc.force_text(forced_call(req.get("tool_choice"), tools))   # "required" / {"type": "function", "name": N}
+             kw = responses_api.template_kwargs(req, {"reasoning_effort": svc.effort_default()})
+             try:
+                 self._no_local_images(messages)              # as on the chat route: no file read for a foreign page
++            except VideoError as e:
++                raise ResponsesError(str(e), "input", e.code) from None
+             except ValueError as e:
+                 raise ResponsesError(str(e), "input") from None
+             try:
+@@ -9150,7 +9267,7 @@ def make_handler(svc: Service):
+                 raise ResponsesError(str(e), str(e).partition(":")[0]) from None
+             # #924 (opt-in): a Codex compaction request is rendered with its conversation's tools, so its prompt
+             # starts as the cached one did; the parser and the response keep the request's own tools
+-            shown = responses_api.prompt_tools(req, tools) if svc.codex_compaction_cache else tools
++            shown = responses_api.prompt_tools(req, tools) if svc.codex_compaction_cache and not has_video(messages) else tools
+             try:
+                 try:
+                     ids, thinking, max_new = svc.prepare(messages, shown, kw, int(req.get("max_output_tokens") or 0), force=force,
+@@ -9163,6 +9280,8 @@ def make_handler(svc: Service):
+                                                           req=req, cancel=cancel)
+             except ResponsesError:
+                 raise
++            except VideoError as e:
++                raise ResponsesError(str(e), "input", e.code) from None
+             except ValueError as e:                          # too long for the context, an image without vision
+                 raise ResponsesError(str(e), "input", "context_length_exceeded" if "context" in str(e) else None) \
+                     from None
+@@ -10087,6 +10206,13 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
+         cfg["arch"] = arch_from_tokenizer(None, tcfg.get("pre"))
+         print(f"[strata] inferred model family {cfg['arch']} from the tokenizer; "
+               f"add \"arch\": \"{cfg['arch']}\" to the config to say it outright", flush=True)
++    # Validate only explicitly enabled V6 configs, before spawning any engine.
++    try:
++        native_video_runtime = NativeVideoRuntime.from_config(cfg)
++        if native_video_runtime is not None and a.engine != "strata":
++            raise VideoError("native_video_unavailable", "native video requires the Strata GGUF engine")
++    except VideoError as e:
++        ap.error(str(e))
+     hub = hub_from_config(cfg, a.mcp_config)            # before the minutes of loading: a bad entry stops here
+     if a.offline and (hub is not None or cfg.get("before_load") or a.before_load):
+         ap.error("--offline requires MCP servers and before_load commands to be disabled in this profile")
+@@ -10226,6 +10352,7 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
+                   model_name=default_model_name(cfg), vision=vision,
+                   sampling_defaults=sampling_defaults,
+                   fit_max_tokens=a.fit_max_tokens or (not a.no_fit_max_tokens and cfg.get("fit_max_tokens") is not False))
++    svc.native_video_runtime = native_video_runtime
+     svc.launch_attestation = launch_attestation
+     if cfg.get("arch") == "hy4-flash" and "--vision-shard" in cfg.get("args", []) and a.engine == "strata":
+         svc.vision = Hy4FlashPictures(tmp_dir=Path(cfg["log"]).parent / "hy4-flash-pictures" if cfg.get("log") else None)
+diff --git a/terminal/serve/server_parts/openai_api.py b/terminal/serve/server_parts/openai_api.py
+index 961b71a..f80fd2e 100644
+--- a/terminal/serve/server_parts/openai_api.py
++++ b/terminal/serve/server_parts/openai_api.py
+@@ -207,6 +207,8 @@ def openai_collect(chunks) -> dict:
+         out["strata_rejected_tool_calls"] = last["strata_rejected_tool_calls"]
+     if last.get("strata_unread_tool_markup"):
+         out["strata_unread_tool_markup"] = last["strata_unread_tool_markup"]
++    if last.get("strata_video"):
++        out["strata_video"] = last["strata_video"]
+     return out
+
+
+diff --git a/terminal/tools/vision/own/CMakeLists.txt b/terminal/tools/vision/own/CMakeLists.txt
+index f0ebcb3..a38658d 100644
+--- a/terminal/tools/vision/own/CMakeLists.txt
++++ b/terminal/tools/vision/own/CMakeLists.txt
+@@ -190,3 +190,28 @@ endif()
+ if(NOT STRATA_VIT_OWN_STANDALONE)
+   set_target_properties(strata-vision-own strata-vision-own-test strata-vision-own-cpu-test strata-vision-own-prep-check strata-vision-own-compare strata-vision-own-resize-vectors PROPERTIES EXCLUDE_FROM_ALL ON)
+ endif()
++
++# V3 internal streaming qualification tool (no public video capability yet).
++add_executable(strata-vision-video-cpu video_cpu_main.cpp)
++target_link_libraries(strata-vision-video-cpu PRIVATE strata_vit_own)
++if(NOT STRATA_VIT_OWN_STANDALONE)
++  set_target_properties(strata-vision-video-cpu PROPERTIES EXCLUDE_FROM_ALL ON)
++endif()
++
++# V4 private worker. CUDA only; CPU/HIP/SYCL/Metal retain their old capabilities.
++if(_vit_cuda)
++  add_executable(strata-vision-video-cuda video_cuda_main.cpp)
++  target_link_libraries(strata-vision-video-cuda PRIVATE strata_vit_own)
++  if(NOT STRATA_VIT_OWN_STANDALONE)
++    set_target_properties(strata-vision-video-cuda PROPERTIES EXCLUDE_FROM_ALL ON)
++  endif()
++endif()
++add_executable(strata-vision-video-budget-test test_video_gpu_budget.cpp)
++target_link_libraries(strata-vision-video-budget-test PRIVATE strata_vit_own)
++if(NOT STRATA_VIT_OWN_STANDALONE)
++  set_target_properties(strata-vision-video-budget-test PROPERTIES EXCLUDE_FROM_ALL ON)
++endif()
++
++# V10 host-only probe for the exact framed RGB8 worker loop (no CUDA required).
++add_executable(strata-vision-video-v10-wire-probe video_v10_wire_probe.cpp)
++set_target_properties(strata-vision-video-v10-wire-probe PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED YES)
+diff --git a/terminal/tools/vision/own/image_prep.cpp b/terminal/tools/vision/own/image_prep.cpp
+index f503740..18469cc 100644
+--- a/terminal/tools/vision/own/image_prep.cpp
++++ b/terminal/tools/vision/own/image_prep.cpp
+@@ -61,4 +61,47 @@ bool prepare_image(const ImageU8& src, const VitGeometry& g, int min_tokens, int
+     return true;
+ }
+
++// Limit the internal video raster to V1's default prepared pixel budget. The
++// operator may raise V1 limits later, but V3 must explicitly qualify that case.
++static bool video_raster(int w, int h, const VitGeometry& g, size_t& n, std::string& err) {
++    if (g.patch_taps != 2 || g.patch <= 0 || g.patch > 128 || g.merge != 2 ||
++        g.projector != "qwen3vl_merger") {
++        err = "video requires a supported two-tap Qwen vision tower"; return false;
++    }
++    if (w <= 0 || h <= 0 || w % g.align() || h % g.align() ||
++        (uint64_t) w * (uint64_t) h > 1920ull * 1088ull) {
++        err = "invalid or oversized aligned video raster"; return false;
++    }
++    n = (size_t) w * h;
++    return true;
++}
++
++bool prepare_video_frame(const ImageU8& src, const VitGeometry& g, PreparedImage& out, std::string& err) {
++    size_t n = 0;
++    if (!video_raster(src.w, src.h, g, n, err)) return false;
++    if (src.rgb.size() != n * 3) { err = "invalid video RGB byte count"; return false; }
++    for (int c = 0; c < 3; ++c)
++        if (!std::isfinite(g.mean[c]) || !std::isfinite(g.stdv[c]) || g.stdv[c] <= 0) {
++            err = "invalid video normalization"; return false;
++        }
++    PreparedImage result;
++    result.w = src.w; result.h = src.h; result.chw.resize(n * 3);
++    for (size_t i = 0; i < n; ++i)
++        for (int c = 0; c < 3; ++c) result.chw[c * n + i] = ((float) src.rgb[i * 3 + c] / 255.0f - g.mean[c]) / g.stdv[c];
++    out = std::move(result);
++    return true;
++}
++
++bool validate_video_pair(const PreparedImage& first, const PreparedImage& second, const VitGeometry& g, std::string& err) {
++    size_t n = 0;
++    if (!video_raster(first.w, first.h, g, n, err)) return false;
++    if (first.w != second.w || first.h != second.h || first.chw.size() != n * 3 || second.chw.size() != n * 3) {
++        err = "video pair must have two complete frames of identical shape"; return false;
++    }
++    for (const auto* frame : {&first, &second})
++        for (float v : frame->chw)
++            if (!std::isfinite(v)) { err = "nonfinite video pixel"; return false; }
++    return true;
++}
++
+ }  // namespace strata_vit
+diff --git a/terminal/tools/vision/own/image_prep.h b/terminal/tools/vision/own/image_prep.h
+index 6992884..c3bb873 100644
+--- a/terminal/tools/vision/own/image_prep.h
++++ b/terminal/tools/vision/own/image_prep.h
+@@ -51,6 +51,11 @@ void resize_pad_ceil(const ImageU8& src, ImageU8& dst, Size2 target);
+ bool prepare_image(const ImageU8& src, const VitGeometry& g, int min_tokens, int max_tokens, PreparedImage& out, std::string& err,
+                    ImageU8* resized = nullptr);
+
++// V2 already selected/resized the video raster. Never run image smart_resize again.
++// This fixed-size preparation preserves the reserved spatial/temporal grid exactly.
++bool prepare_video_frame(const ImageU8& src, const VitGeometry& g, PreparedImage& out, std::string& err);
++bool validate_video_pair(const PreparedImage& first, const PreparedImage& second, const VitGeometry& g, std::string& err);
++
+ // the size prepare_image would give (no pixels touched)
+ Size2 prepared_size(int w, int h, const VitGeometry& g, int min_tokens, int max_tokens);
+
+diff --git a/terminal/tools/vision/own/vit_cpu.cpp b/terminal/tools/vision/own/vit_cpu.cpp
+index 450926b..b323d0d 100644
+--- a/terminal/tools/vision/own/vit_cpu.cpp
++++ b/terminal/tools/vision/own/vit_cpu.cpp
+@@ -40,7 +40,7 @@ struct VitCpu::Impl {
+     const CpuOps* ops = nullptr;
+     int act_round = 0;                  // STRATA_VIT_REF_ROUND: 0 none, 1 BF16, 2 F16 (the weight's type)
+     std::vector<float> patch_b, pos, post_w, post_b, mm0_b, mm2_b;
+-    Mat patch_w, mm0, mm2;
++    Mat patch_w, patch_w0, patch_w1, mm0, mm2;
+     std::vector<Layer> layers;
+     std::unique_ptr<Team> team;
+     int team_threads = 0;
+@@ -142,10 +142,12 @@ const char* VitCpu::isa_name() const { return impl_->ops ? impl_->ops->name : "n
+ bool VitCpu::load(const Gguf& gg, const VitGeometry& g, std::string& err) {
+     Impl& m = *impl_;
+     std::string why;
++    m.layers.clear();
+     if (!vit_geometry_supported(g, why)) { err = "this tower is not supported: " + why; return false; }
+     m.g = g;
+     m.ops = &cpu_ops(quant::best_isa());
+-    // the patch embedding: the two temporal taps summed (a still picture is fed to both), kept float32 (a small matrix)
++    // Keep the original summed image weights and the two separate video taps.
++    m.patch_w0 = Mat{}; m.patch_w1 = Mat{};
+     {
+         const GgufTensorInfo* t0 = gg.tensor("v.patch_embd.weight");
+         if (!t0) { err = "the mmproj file lacks v.patch_embd.weight"; return false; }
+@@ -155,7 +157,11 @@ bool VitCpu::load(const Gguf& gg, const VitGeometry& g, std::string& err) {
+         if (g.patch_taps == 2) {
+             const GgufTensorInfo* t1 = gg.tensor("v.patch_embd.weight.1");
+             std::vector<float> w1(w.size());
+-            if (!t1 || !gg.read_f32(*t1, w1.data(), err)) { if (err.empty()) err = "the mmproj file lacks v.patch_embd.weight.1"; return false; }
++            if (!t1 || t1->ne != t0->ne) { err = "missing or invalid second temporal tap"; return false; }
++            if (!gg.read_f32(*t1, w1.data(), err)) return false;
++            m.patch_w0.rows = m.patch_w1.rows = g.width;
++            m.patch_w0.cols = m.patch_w1.cols = 3 * g.patch * g.patch;
++            m.patch_w0.f32 = w; m.patch_w1.f32 = w1;
+             for (size_t i = 0; i < w.size(); ++i) w[i] += w1[i];
+         }
+         m.patch_w.kind = 0;
+@@ -175,7 +181,7 @@ bool VitCpu::load(const Gguf& gg, const VitGeometry& g, std::string& err) {
+             !m.read_f(gg, p + "ln2.bias", L.ln2_b, err) || !m.read_m(gg, p + "attn_qkv.weight", L.qkv, err) || !m.read_f(gg, p + "attn_qkv.bias", L.qkv_b, err) ||
+             !m.read_m(gg, p + "attn_out.weight", L.o, err) || !m.read_f(gg, p + "attn_out.bias", L.o_b, err) || !m.read_m(gg, p + "ffn_up.weight", L.up, err) ||
+             !m.read_f(gg, p + "ffn_up.bias", L.up_b, err) || !m.read_m(gg, p + "ffn_down.weight", L.down, err) || !m.read_f(gg, p + "ffn_down.bias", L.down_b, err))
+-            return false;
++            { m.layers.clear(); return false; }
+     }
+     m.act_round = vit_cpu_round_kind(m.layers.empty() ? 0 : m.layers[0].qkv.kind, std::getenv("STRATA_VIT_REF_ROUND"));
+     return true;
+@@ -192,6 +198,20 @@ int vit_cpu_round_kind(int weight_kind, const char* env) {
+ }
+
+ bool VitCpu::encode(const PreparedImage& img, int threads, std::vector<float>& rows, int& nx, int& ny, std::string& err) {
++    return encode_impl(img, nullptr, threads, rows, nx, ny, err);
++}
++
++bool VitCpu::encode_pair(const PreparedImage& first, const PreparedImage& second, int threads,
++                         std::vector<float>& rows, int& nx, int& ny, std::string& err) {
++    rows.clear(); nx = ny = 0;
++    Impl& m = *impl_;
++    if (m.layers.empty() || m.patch_w0.f32.empty() || m.patch_w1.f32.empty()) { err = "two-tap tower not loaded"; return false; }
++    if (!validate_video_pair(first, second, m.g, err)) return false;
++    return encode_impl(first, &second, threads, rows, nx, ny, err);
++}
++
++bool VitCpu::encode_impl(const PreparedImage& img, const PreparedImage* second, int threads,
++                         std::vector<float>& rows, int& nx, int& ny, std::string& err) {
+     Impl& m = *impl_;
+     const VitGeometry& g = m.g;
+     if (m.layers.empty()) { err = "the tower is not loaded"; return false; }
+@@ -233,15 +253,24 @@ bool VitCpu::encode(const PreparedImage& img, int threads, std::vector<float>& r
+         const size_t plane = (size_t) img.w * img.h;
+         for (int r0 = 0; r0 < N; r0 += R) {
+             const int rn = std::min(R, N - r0);
+-            m.rows_par(rn, [&](int i) {
+-                const int t = r0 + i;
+-                float* a = &A[(size_t) i * K0];
+-                const int py = ty[(size_t) t], px = tx[(size_t) t];
+-                for (int c = 0; c < 3; ++c)
+-                    for (int ky = 0; ky < P; ++ky)
+-                        std::memcpy(a + (size_t) c * P * P + (size_t) ky * P, &img.chw[c * plane + (size_t) (py * P + ky) * img.w + (size_t) px * P], (size_t) P * sizeof(float));
+-            });
+-            m.linear(m.patch_w, A.data(), (size_t) K0, rn, x.data() + (size_t) r0 * D, (size_t) D, 0, m.patch_b.data(), false, scratch);
++            auto fill = [&](const PreparedImage& frame) {
++                m.rows_par(rn, [&](int i) {
++                    const int t = r0 + i;
++                    float* a = &A[(size_t) i * K0];
++                    const int py = ty[(size_t) t], px = tx[(size_t) t];
++                    for (int c = 0; c < 3; ++c)
++                        for (int ky = 0; ky < P; ++ky)
++                            std::memcpy(a + (size_t) c * P * P + (size_t) ky * P, &frame.chw[c * plane + (size_t) (py * P + ky) * frame.w + (size_t) px * P], (size_t) P * sizeof(float));
++                });
++            };
++            fill(img);
++            float* dst = x.data() + (size_t) r0 * D;
++            m.linear(second ? m.patch_w0 : m.patch_w, A.data(), (size_t) K0, rn, dst, (size_t) D, 0, m.patch_b.data(), false, scratch);
++            if (second) {
++                fill(*second);
++                // init=1 accumulates without adding bias again (see CpuOps::gemm).
++                m.linear(m.patch_w1, A.data(), (size_t) K0, rn, dst, (size_t) D, 1, nullptr, false, scratch);
++            }
+         }
+     }
+     {
+diff --git a/terminal/tools/vision/own/vit_cpu.h b/terminal/tools/vision/own/vit_cpu.h
+index 52de4b2..f9ac8e5 100644
+--- a/terminal/tools/vision/own/vit_cpu.h
++++ b/terminal/tools/vision/own/vit_cpu.h
+@@ -33,10 +33,17 @@ public:
+     // img: a prepared picture.  rows: nx * ny rows of out_dim floats.  threads <= 0: half the hardware threads, at most 16.
+     bool encode(const PreparedImage& img, int threads, std::vector<float>& rows, int& nx, int& ny, std::string& err);
+
++    // One temporal slice, same geometry and output layout as VitRef::encode_pair.
++    // Like encode(), not concurrently callable on the same instance.
++    bool encode_pair(const PreparedImage& first, const PreparedImage& second, int threads,
++                     std::vector<float>& rows, int& nx, int& ny, std::string& err);
++
+     const VitGeometry& geometry() const;
+     const char* isa_name() const;
+
+ private:
++    bool encode_impl(const PreparedImage& img, const PreparedImage* second, int threads,
++                     std::vector<float>& rows, int& nx, int& ny, std::string& err);
+     struct Impl;
+     std::unique_ptr<Impl> impl_;
+ };
+diff --git a/terminal/tools/vision/own/vit_gpu.cu b/terminal/tools/vision/own/vit_gpu.cu
+index 73b6723..a8301da 100644
+--- a/terminal/tools/vision/own/vit_gpu.cu
++++ b/terminal/tools/vision/own/vit_gpu.cu
+@@ -1,6 +1,7 @@
+ // tools/vision/own/vit_gpu.cu - see vit_gpu.h.  One source for CUDA and HIP (STRATA_VIT_HIP maps the few runtime / BLAS names).
+ #include "vit_gpu.h"
+ #include "vit_f16.h"
++#include "video_gpu_budget.h"
+
+ #include <algorithm>
+ #include <cfloat>
+@@ -119,6 +120,24 @@ __device__ float block_sum(float v) {
+
+
+ // x[t] += patch bias + the position table resized (bilinear, align corners: ggml's maths, in float) to the token's grid position
++#if defined(STRATA_VIT_CUDA)
++// V10: one RGB8 upload per frame; generate the exact same merged-patch
++// row order as the legacy host im2col. LUT is computed once on the host
++// with the original FP32 normalization expression, so no new rounding rule.
++__global__ void k_video_rgb_patches(const uint8_t* rgb, const float* lut, float* dst,
++                                    size_t count, int w, int P, int nbx) {
++    for (size_t i=(size_t)blockIdx.x*blockDim.x+threadIdx.x; i<count;
++         i+=(size_t)blockDim.x*gridDim.x) {
++        const int area=P*P, K=3*area;
++        const int t=(int)(i/K), local=(int)(i%K), c=local/area, k=local%area;
++        const int b=t/4, r=t%4;
++        const int py=2*(b/nbx)+r/2, px=2*(b%nbx)+r%2;
++        const size_t pixel=(size_t)(py*P+k/P)*w+(px*P+k%P);
++        dst[i]=lut[c*256+rgb[pixel*3+c]];
++    }
++}
++#endif
++
+ __global__ void k_patch_post(float* __restrict__ x, const float* __restrict__ bias, const float* __restrict__ pos, int G, int pw, int ph, int nbx, int D) {
+     const int t = blockIdx.x, b = t / 4, r = t % 4;
+     const int ty = 2 * (b / nbx) + r / 2, tx = 2 * (b % nbx) + r % 2;
+@@ -461,6 +480,14 @@ struct VitGpuImpl {
+     size_t n_weight_allocs = 0;
+
+     float *patch_w = nullptr, *patch_b = nullptr, *pos = nullptr, *post_w = nullptr, *post_b = nullptr, *mm0_b = nullptr, *mm2_b = nullptr;
++    // Only allocated for an explicitly loaded video tower. The legacy summed
++    // weight and original image path remain unchanged (including VRAM use).
++    float *patch_w0 = nullptr, *patch_w1 = nullptr;
++    size_t video_budget_bytes = 0;
++    int video_max_patches = 0;
++    bool video_rgb8 = false;
++    uint8_t* d_video_rgb = nullptr;
++    float* d_video_lut = nullptr;
+     DevW mm0, mm2;
+     std::vector<DevLayer> layers;
+     bool q8_expand = false;           // STRATA_VIT_Q8_EXPAND=1: opt out of compact Q8_0 weight storage (#6470)
+@@ -683,6 +710,7 @@ struct VitGpuImpl {
+     }
+
+     ~VitGpuImpl() {
++        if (!blas && allocs.empty()) return; // empty/failed-before-context load
+         (void) cudaSetDevice(device);
+ #if defined(STRATA_VIT_HIPBLASLT)
+         lt_close();
+@@ -691,13 +719,19 @@ struct VitGpuImpl {
+         if (blas) cublasDestroy(blas);
+     }
+     template <class T> bool alloc(T*& p, size_t n, std::string& err, bool weight) {
++        // Check before requesting memory, including the additional video taps.
++        // Zero budget means the original image-only allocator policy.
++        size_t allocation_bytes = 0;
++        if (!video_allocation_bytes(n, sizeof(T), bytes, video_budget_bytes, allocation_bytes)) {
++            err = "GPU vision allocation exceeds byte budget or overflows"; return false;
++        }
+         void* q = nullptr;
+-        const cudaError_t e = cudaMalloc(&q, n * sizeof(T));
++        const cudaError_t e = cudaMalloc(&q, allocation_bytes);
+         if (e != cudaSuccess) { err = std::string("GPU memory: ") + cudaGetErrorString(e); (void) cudaGetLastError(); return false; }
+         p = (T*) q;
+         allocs.push_back(q);
+-        bytes += n * sizeof(T);
+-        if (!weight) work_bytes += n * sizeof(T);
++        bytes += allocation_bytes;
++        if (!weight) work_bytes += allocation_bytes;
+         return true;
+     }
+     bool upload_f32(float*& dst, const Gguf& gg, const std::string& name, std::string& err) {
+@@ -775,8 +809,13 @@ struct VitGpuImpl {
+     static cudaDataType_t dtype(Kind k) { return k == K_F32 ? CUDA_R_32F : (k == K_F16 || k == K_BH || k == K_HF) ? CUDA_R_16F : CUDA_R_16BF; }
+
+     // y[M][N] (float32) = A[M][K] (kind of w) * w^T
+-    bool gemm(const DevW& w, const void* A, int M, void* y, cudaDataType_t kind_a, std::string& err) {
+-        const float alpha = 1.0f, beta = 0.0f;
++    bool gemm(const DevW& w, const void* A, int M, void* y, cudaDataType_t kind_a, std::string& err, float beta = 0.0f) {
++        // Accumulation is used only by the two FP32 temporal patch products.
++        // The 16-bit/hipBLASLt paths retain their original beta=0 semantics.
++        if (beta != 0.0f && (kind_a != CUDA_R_32F || w.kind != K_F32 || w.is_q8)) {
++            err = "non-FP32 vision accumulation is not supported"; return false;
++        }
++        const float alpha = 1.0f;
+         const void* wp = w.p;
+         if (w.is_q8) {
+             const size_t n = (size_t) w.rows * (size_t) w.cols;
+@@ -815,6 +854,9 @@ struct VitGpuImpl {
+     static int blocks_for(size_t n, int per = 256) { return (int) std::min<size_t>((n + per - 1) / per, 65535); }
+
+     bool size_buffers(int patches, std::string& err) {
++        if (video_max_patches && (patches <= 0 || patches > video_max_patches)) {
++            err = "video spatial patch budget exceeded"; return false;
++        }
+         if (patches <= cap_patches) return true;
+         (void) cudaSetDevice(device);
+         // free the old work buffers and take new ones sized for this many patches
+@@ -848,6 +890,22 @@ struct VitGpuImpl {
+         y16_elems = pv16_elems = 0;
+         if (ok && hpa16) { y16_elems = R * std::max<size_t>(3 * D, F); ok = alloc(d_y16, y16_elems, err, false); }
+         if (ok && hpa16_att) { pv16_elems = N * D; ok = alloc(d_pv16, pv16_elems, err, false); }
++#endif
++#if defined(STRATA_VIT_CUDA)
++        if (ok && video_rgb8) {
++            d_video_rgb=nullptr; d_video_lut=nullptr;
++            float lut[3*256];
++            for (int c=0;c<3;++c) {
++                if (!std::isfinite(g.mean[c]) || !std::isfinite(g.stdv[c]) || g.stdv[c]<=0) {
++                    err="invalid video normalization"; return false;
++                }
++                for (int v=0;v<256;++v) lut[c*256+v]=((float)v/255.0f-g.mean[c])/g.stdv[c];
++            }
++            ok=alloc(d_video_rgb,N*K0,err,false) && alloc(d_video_lut,3*256,err,false);
++            if (ok && cudaMemcpy(d_video_lut,lut,sizeof(lut),cudaMemcpyHostToDevice)!=cudaSuccess) {
++                err="GPU video LUT copy failed"; ok=false;
++            }
++        }
+ #endif
+         if (ok && !alloc(d_S, sp_elems, err, false)) {
+             // no room for the large chunk (a small card, or the engine beside the reader): the 16 MB chunk instead, slower, never an error
+@@ -987,6 +1045,15 @@ bool VitGpu::load(const Gguf& gg, const VitGeometry& g, int device, int max_patc
+             const GgufTensorInfo* t1 = gg.tensor("v.patch_embd.weight.1");
+             w1.resize(w0.size());
+             if (!t1 || !gg.read_f32(*t1, w1.data(), err)) { if (err.empty()) err = "the mmproj file lacks v.patch_embd.weight.1"; return false; }
++            if (m.video_max_patches) {
++                // Before summation: preserve temporal order and both learned
++                // weight sets exactly as decoded from GGUF (FP32 on device).
++                if (!m.alloc(m.patch_w0, w0.size(), err, true) || !m.alloc(m.patch_w1, w1.size(), err, true)) return false;
++                if (cudaMemcpy(m.patch_w0, w0.data(), w0.size() * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess ||
++                    cudaMemcpy(m.patch_w1, w1.data(), w1.size() * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess) {
++                    err = "GPU temporal weight copy failed"; return false;
++                }
++            }
+             for (size_t i = 0; i < w0.size(); ++i) w0[i] += w1[i];
+         }
+         if (!m.alloc(m.patch_w, w0.size(), err, true)) return false;
+@@ -1030,10 +1097,81 @@ bool VitGpu::load(const Gguf& gg, const VitGeometry& g, int device, int max_patc
+     if (const char* e = std::getenv("STRATA_VIT_SCORES_LARGE")) { const long v = std::atol(e); if (v >= 1) m.kScoreElemsLarge = (size_t) v << 20; }
+     if (const char* e = std::getenv("STRATA_VIT_NPAD")) { const int v = std::atoi(e); if (v >= 8 && v % 8 == 0) m.n_pad = v; }
+     if (const char* e = std::getenv("STRATA_VIT_QALIGN")) { const int v = std::atoi(e); if (v >= 1) m.q_align = v; }
+-    return m.size_buffers(std::max(max_patches, 16), err);
++    return m.size_buffers(m.video_max_patches ? max_patches : std::max(max_patches, 16), err);
++}
++
++#if defined(STRATA_VIT_CUDA)
++bool VitGpu::load_video(const Gguf& gg, const VitGeometry& g, int device, int max_patches,
++                        size_t max_device_bytes, std::string& err, bool rgb8) {
++    if (impl_->blas || !impl_->allocs.empty()) { err = "video requires a fresh GPU tower"; return false; }
++    if (device < 0 || !video_gpu_limits(g, max_patches, max_device_bytes, err)) {
++        if (device < 0) err = "invalid CUDA device";
++        return false;
++    }
++    // Revalidate the temporal tensors against the supplied, supported geometry.
++    // Normal callers obtain g from vit_geometry_from_gguf before this call.
++    const auto* t0 = gg.tensor("v.patch_embd.weight");
++    const auto* t1 = gg.tensor("v.patch_embd.weight.1");
++    const std::vector<int64_t> shape = {g.patch, g.patch, 3, g.width};
++    if (!t0 || !t1 || t0->ne != shape || t1->ne != shape) {
++        err = "invalid temporal patch tensors"; return false;
++    }
++    VitGpu candidate;
++    candidate.impl_->video_budget_bytes = max_device_bytes;
++    candidate.impl_->video_max_patches = max_patches;
++    candidate.impl_->video_rgb8 = rgb8;
++    // On failure, candidate destroys even partially uploaded allocations.
++    if (!candidate.load(gg, g, device, max_patches, err)) return false;
++    impl_.swap(candidate.impl_);
++    // The displaced empty implementation never owns CUDA resources. Its
++    // destructor does not change the active CUDA device (see ~VitGpuImpl).
++    return true;
++}
++
++bool VitGpu::encode_pair(const PreparedImage& first, const PreparedImage& second,
++                         std::vector<float>& rows, int& nx, int& ny, std::string& err) {
++    rows.clear(); nx = ny = 0;
++    const auto& m = *impl_;
++    if (!m.patch_w0 || !m.patch_w1 || m.layers.empty() || !m.video_max_patches) {
++        err = "CUDA video tower is not loaded"; return false;
++    }
++    if (!validate_video_pair(first, second, m.g, err)) return false;
++    const size_t patches = (size_t)(first.w / m.g.patch) * (size_t)(first.h / m.g.patch);
++    if (patches > (size_t)m.video_max_patches) { err = "video spatial patch budget exceeded"; return false; }
++    std::vector<float> result;
++    int rx = 0, ry = 0;
++    if (!encode_impl(first, &second, result, rx, ry, err)) return false;
++    for (float v : result) if (!std::isfinite(v)) { err = "nonfinite CUDA video embedding"; return false; }
++    rows.swap(result); nx = rx; ny = ry;
++    return true;
+ }
+
++bool VitGpu::encode_rgb_pair(const ImageU8& first, const ImageU8& second,
++                             std::vector<float>& rows, int& nx, int& ny, std::string& err) {
++    rows.clear(); nx=ny=0;
++    const auto& m=*impl_; const auto& g=m.g;
++    if (!m.video_rgb8 || !m.d_video_rgb || !m.d_video_lut || !m.patch_w0 || !m.patch_w1 ||
++        first.w<=0 || first.h<=0 || first.w!=second.w || first.h!=second.h ||
++        first.w%g.align() || first.h%g.align() || (uint64_t)first.w*first.h>1920ull*1088ull ||
++        first.rgb.size()!=(size_t)first.w*first.h*3 || second.rgb.size()!=first.rgb.size() ||
++        (size_t)(first.w/g.patch)*(first.h/g.patch)>(size_t)m.video_max_patches) {
++        err="invalid RGB8 video pair or unloaded tower"; return false;
++    }
++    PreparedImage shape; shape.w=first.w; shape.h=first.h;
++    std::vector<float> result; int rx=0,ry=0;
++    if (!encode_impl(shape,&shape,result,rx,ry,err,&first,&second)) return false;
++    for (float v:result) if (!std::isfinite(v)) { err="nonfinite CUDA video embedding"; return false; }
++    rows.swap(result); nx=rx; ny=ry; return true;
++}
++#endif
++
+ bool VitGpu::encode(const PreparedImage& img, std::vector<float>& rows, int& nx, int& ny, std::string& err) {
++    return encode_impl(img, nullptr, rows, nx, ny, err);
++}
++
++bool VitGpu::encode_impl(const PreparedImage& img, const PreparedImage* second,
++                         std::vector<float>& rows, int& nx, int& ny, std::string& err,
++                         const ImageU8* raw_first, const ImageU8* raw_second) {
+     VitGpuImpl& m = *impl_;
+     const VitGeometry& g = m.g;
+     if (m.layers.empty()) { err = "the tower is not loaded"; return false; }
+@@ -1063,23 +1201,53 @@ bool VitGpu::encode(const PreparedImage& img, std::vector<float>& rows, int& nx,
+         pmark = now;
+     };
+     const int K0 = 3 * P * P;
+-    {   // the patch matrix [N][K0], channel-major per patch, tokens in 2x2-merge order, built on the host; it lives in the context buffer (free until the first attention)
+-        std::vector<float> pm((size_t) N * K0);
++    {   // One host im2col buffer and the existing device context buffer. Each
++        // frame uses the SAME spatial layout; both GEMMs use the BLAS handle's
++        // default stream, so the second upload cannot overwrite the first
++        // product's input before it is consumed. No full clip allocation.
++        std::vector<float> pm;
++        if (!raw_first) pm.resize((size_t) N * K0);
+         const size_t plane = (size_t) img.w * img.h;
+-        for (int t = 0; t < N; ++t) {
+-            const int b = t / 4, r = t % 4, py = 2 * (b / nbx) + r / 2, px = 2 * (b % nbx) + r % 2;
+-            float* a = &pm[(size_t) t * K0];
+-            for (int c = 0; c < 3; ++c)
+-                for (int ky = 0; ky < P; ++ky)
+-                    std::memcpy(a + (size_t) c * P * P + (size_t) ky * P, &img.chw[c * plane + (size_t) (py * P + ky) * img.w + (size_t) px * P], (size_t) P * sizeof(float));
++        auto upload_patches = [&](const PreparedImage& frame, const ImageU8* raw) {
++#if defined(STRATA_VIT_CUDA)
++            if (raw) {
++                if (cudaMemcpy(m.d_video_rgb,raw->rgb.data(),raw->rgb.size(),cudaMemcpyHostToDevice)!=cudaSuccess) {
++                    err="GPU RGB8 copy failed"; return false;
++                }
++                const size_t count=(size_t)N*K0;
++                k_video_rgb_patches<<<VitGpuImpl::blocks_for(count),256>>>(m.d_video_rgb,m.d_video_lut,m.d_ctx,count,frame.w,P,nbx);
++                return sync_err("GPU RGB8 patch preparation");
++            }
++#else
++            (void)raw;
++#endif
++            for (int t = 0; t < N; ++t) {
++                const int b = t / 4, r = t % 4, py = 2 * (b / nbx) + r / 2, px = 2 * (b % nbx) + r % 2;
++                float* a = &pm[(size_t) t * K0];
++                for (int c = 0; c < 3; ++c)
++                    for (int ky = 0; ky < P; ++ky)
++                        std::memcpy(a + (size_t) c * P * P + (size_t) ky * P, &frame.chw[c * plane + (size_t) (py * P + ky) * frame.w + (size_t) px * P], (size_t) P * sizeof(float));
++            }
++            if (cudaMemcpy(m.d_ctx, pm.data(), pm.size() * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess) {
++                err = "GPU patch copy failed"; return false;
++            }
++            return true;
++        };
++        if (!upload_patches(img,raw_first)) return false;
++        stage(0);
++        DevW pw_w;
++        pw_w.p = second ? m.patch_w0 : m.patch_w;
++        pw_w.kind = K_F32; pw_w.rows = D; pw_w.cols = K0;
++        if (!m.gemm(pw_w, m.d_ctx, N, m.d_x, CUDA_R_32F, err)) return false;
++        if (second) {
++            // z = W0*F0 + W1*F1, accumulating into d_x (beta=1).
++            // Bias and spatial position are added exactly once below.
++            if (!upload_patches(*second,raw_second)) return false;
++            pw_w.p = m.patch_w1;
++            if (!m.gemm(pw_w, m.d_ctx, N, m.d_x, CUDA_R_32F, err, 1.0f)) return false;
+         }
+-        if (cudaMemcpy(m.d_ctx, pm.data(), pm.size() * 4, cudaMemcpyHostToDevice) != cudaSuccess) { err = "GPU copy failed"; return false; }
+     }
+-    stage(0);
+-    // patch embedding (float32 GEMM), then bias + position
+-    DevW pw_w;
+-    pw_w.p = m.patch_w; pw_w.kind = K_F32; pw_w.rows = D; pw_w.cols = K0;
+-    if (!m.gemm(pw_w, m.d_ctx, N, m.d_x, CUDA_R_32F, err)) return false;
++    // Add bias + position once, then use the unchanged tower for this slice.
+     k_patch_post<<<N, 256>>>(m.d_x, m.patch_b, m.pos, g.pos_grid, pw, ph, nbx, D);
+     if (!sync_err("patch embedding")) return false;
+     stage(1);
+diff --git a/terminal/tools/vision/own/vit_gpu.h b/terminal/tools/vision/own/vit_gpu.h
+index 893fa59..6c4b1a8 100644
+--- a/terminal/tools/vision/own/vit_gpu.h
++++ b/terminal/tools/vision/own/vit_gpu.h
+@@ -66,10 +66,33 @@ public:
+     // Same contract as VitRef::encode.
+     bool encode(const PreparedImage& img, std::vector<float>& rows, int& nx, int& ny, std::string& err);
+
++#if defined(STRATA_VIT_CUDA)
++    // Opt-in two-tap video tower. A fresh instance is required. max_patches is
++    // the maximum spatial patches in ONE temporal slice, not the clip length.
++    // max_device_bytes bounds allocations owned/tracked by this tower; CUDA
++    // context, cuBLAS workspace and other processes are outside that budget.
++    // On failure the instance remains empty and no video capability is exposed.
++    bool load_video(const Gguf& gg, const VitGeometry& g, int device, int max_patches,
++                    size_t max_device_bytes, std::string& err, bool rgb8 = false);
++
++    // One temporal pair, ordered first -> second; same spatial row layout as
++    // VitCpu::encode_pair. Serial calls only, no implicit CPU/image fallback.
++    // Outputs are empty/zero on failure. Timestamp metadata belongs to Control.
++    bool encode_pair(const PreparedImage& first, const PreparedImage& second,
++                     std::vector<float>& rows, int& nx, int& ny, std::string& err);
++    bool encode_rgb_pair(const ImageU8& first, const ImageU8& second,
++                         std::vector<float>& rows, int& nx, int& ny, std::string& err);
++#endif
++
+     // Bytes of device memory held now (weights + work buffers).
+     size_t device_bytes() const;
+
+ private:
++#if defined(STRATA_VIT_CUDA) || defined(STRATA_VIT_HIP)
++    bool encode_impl(const PreparedImage& img, const PreparedImage* second,
++                     std::vector<float>& rows, int& nx, int& ny, std::string& err,
++                     const ImageU8* raw_first = nullptr, const ImageU8* raw_second = nullptr);
++#endif
+     std::unique_ptr<VitGpuImpl> impl_;
+ };
+
+diff --git a/terminal/tools/vision/own/vit_ref.cpp b/terminal/tools/vision/own/vit_ref.cpp
+index 7ed6432..31d3238 100644
+--- a/terminal/tools/vision/own/vit_ref.cpp
++++ b/terminal/tools/vision/own/vit_ref.cpp
+@@ -180,12 +180,17 @@ double cosine(const float* a, const float* b, size_t n) {
+ bool VitRef::load(const Gguf& gg, const VitGeometry& g, std::string& err) {
+     g_ = g;
+     std::string why;
++    layers_.clear();
+     if (!vit_geometry_supported(g, why)) { err = "this tower is not supported: " + why; return false; }
+-    // the two temporal taps of the patch embedding are summed: a still picture is fed to both
++    // Preserve the still-image summed weights exactly; keep both taps for video.
++    patch_w0_.clear(); patch_w1_.clear();
+     std::vector<float> w0, w1;
+     if (!read_t(gg, "v.patch_embd.weight", w0, err)) return false;
++    if (w0.size() != (size_t) g.width * 3 * g.patch * g.patch) { err = "invalid patch weights"; return false; }
+     if (g.patch_taps == 2) {
+         if (!read_t(gg, "v.patch_embd.weight.1", w1, err)) return false;
++        if (w1.size() != w0.size()) { err = "invalid second temporal tap shape"; return false; }
++        patch_w0_ = w0; patch_w1_ = w1;
+         for (size_t i = 0; i < w0.size(); ++i) w0[i] += w1[i];
+     }
+     patch_w_ = std::move(w0);
+@@ -209,12 +214,25 @@ bool VitRef::load(const Gguf& gg, const VitGeometry& g, std::string& err) {
+             !read_t(gg, p + "attn_out.weight", L.o_w, err) || !read_t(gg, p + "attn_out.bias", L.o_b, err) ||
+             !read_t(gg, p + "ffn_up.weight", L.up_w, err) || !read_t(gg, p + "ffn_up.bias", L.up_b, err) ||
+             !read_t(gg, p + "ffn_down.weight", L.down_w, err) || !read_t(gg, p + "ffn_down.bias", L.down_b, err))
+-            return false;
++            { layers_.clear(); return false; }
+     }
+     return true;
+ }
+
+ bool VitRef::encode(const PreparedImage& img, int threads, std::vector<float>& rows, int& nx, int& ny, std::string& err) const {
++    return encode_impl(img, nullptr, threads, rows, nx, ny, err);
++}
++
++bool VitRef::encode_pair(const PreparedImage& first, const PreparedImage& second, int threads,
++                         std::vector<float>& rows, int& nx, int& ny, std::string& err) const {
++    rows.clear(); nx = ny = 0;
++    if (layers_.empty() || patch_w0_.empty() || patch_w1_.empty()) { err = "two-tap tower not loaded"; return false; }
++    if (!validate_video_pair(first, second, g_, err)) return false;
++    return encode_impl(first, &second, threads, rows, nx, ny, err);
++}
++
++bool VitRef::encode_impl(const PreparedImage& img, const PreparedImage* second, int threads,
++                         std::vector<float>& rows, int& nx, int& ny, std::string& err) const {
+     const VitGeometry& g = g_;
+     const int P = g.patch, D = g.width, H = g.heads, HD = g.head_dim, F = g.ffn;
+     if (layers_.empty()) { err = "the tower is not loaded"; return false; }
+@@ -235,19 +253,36 @@ bool VitRef::encode(const PreparedImage& img, int threads, std::vector<float>& r
+
+     // ---- patch embedding: im2col in merge order, one GEMM ----
+     const int K0 = 3 * P * P;
+-    std::vector<float> A((size_t) N * K0);
+-    const size_t plane = (size_t) img.w * img.h;
+-    parallel_for(N, nth, [&](int t) {
+-        float* a = &A[(size_t) t * K0];
+-        const int py = ty[(size_t) t], px = tx[(size_t) t];
+-        for (int c = 0; c < 3; ++c)
+-            for (int ky = 0; ky < P; ++ky)
+-                std::memcpy(a + (size_t) c * P * P + (size_t) ky * P, &img.chw[c * plane + (size_t) (py * P + ky) * img.w + (size_t) px * P], (size_t) P * sizeof(float));
+-    });
+     std::vector<float> x((size_t) N * D);
+-    gemm(A.data(), (size_t) K0, N, K0, patch_w_.data(), D, patch_b_.data(), x.data(), (size_t) D, nth);
+-    A.clear();
+-    A.shrink_to_fit();
++    if (second) {
++        const size_t plane = (size_t) img.w * img.h;
++        parallel_for(N, nth, [&](int t) {
++            for (int d = 0; d < D; ++d) {
++                double sum = patch_b_[(size_t) d];
++                for (int c = 0; c < 3; ++c)
++                    for (int ky = 0; ky < P; ++ky)
++                        for (int kx = 0; kx < P; ++kx) {
++                            const size_t i = (size_t) c * plane + (size_t) (ty[t] * P + ky) * img.w + tx[t] * P + kx;
++                            const size_t k = (size_t) d * K0 + (size_t) c * P * P + ky * P + kx;
++                            sum += (double) patch_w0_[k] * img.chw[i] + (double) patch_w1_[k] * second->chw[i];
++                        }
++                x[(size_t) t * D + d] = (float) sum;
++            }
++        });
++    } else {
++        std::vector<float> A((size_t) N * K0);
++        const size_t plane = (size_t) img.w * img.h;
++        parallel_for(N, nth, [&](int t) {
++            float* a = &A[(size_t) t * K0];
++            const int py = ty[(size_t) t], px = tx[(size_t) t];
++            for (int c = 0; c < 3; ++c)
++                for (int ky = 0; ky < P; ++ky)
++                    std::memcpy(a + (size_t) c * P * P + (size_t) ky * P, &img.chw[c * plane + (size_t) (py * P + ky) * img.w + (size_t) px * P], (size_t) P * sizeof(float));
++        });
++        gemm(A.data(), (size_t) K0, N, K0, patch_w_.data(), D, patch_b_.data(), x.data(), (size_t) D, nth);
++        A.clear();
++        A.shrink_to_fit();
++    }
+
+     // ---- the position table resized to the patch grid (bilinear, align corners: ggml's upscale with the same float maths), added ----
+     {
+diff --git a/terminal/tools/vision/own/vit_ref.h b/terminal/tools/vision/own/vit_ref.h
+index 4546469..379cf65 100644
+--- a/terminal/tools/vision/own/vit_ref.h
++++ b/terminal/tools/vision/own/vit_ref.h
+@@ -28,9 +28,16 @@ public:
+     // threads <= 0: all hardware threads.
+     bool encode(const PreparedImage& img, int threads, std::vector<float>& rows, int& nx, int& ny, std::string& err) const;
+
++    // A temporal slice: two separately normalized RGB frames, same aligned raster.
++    // The first and second frame use the respective GGUF temporal tap; one output grid.
++    bool encode_pair(const PreparedImage& first, const PreparedImage& second, int threads,
++                     std::vector<float>& rows, int& nx, int& ny, std::string& err) const;
++
+     const VitGeometry& geometry() const { return g_; }
+
+ private:
++    bool encode_impl(const PreparedImage& img, const PreparedImage* second, int threads,
++                     std::vector<float>& rows, int& nx, int& ny, std::string& err) const;
+     struct Layer {
+         std::vector<float> ln1_w, ln1_b, ln2_w, ln2_b, qkv_w, qkv_b, o_w, o_b, up_w, up_b, down_w, down_b;
+     };
+@@ -38,6 +45,7 @@ private:
+     // STRATA_VIT_REF_ROUND=1 (a diagnostic): each matrix product's input is rounded to its weight's 16-bit type (BF16 or F16) first, as ggml's CPU
+     // and CUDA backends do; it shows how much of a difference to mtmd is that rounding and how much is the maths.  0: no rounding (the reference).
+     int act_round_ = 0;               // 0 none, 1 BF16, 2 F16
++    std::vector<float> patch_w0_, patch_w1_; // unsummed video taps, first/second frame
+     std::vector<float> patch_w_;      // [width][3 * patch * patch], the taps summed
+     std::vector<float> patch_b_, pos_, post_w_, post_b_, mm0_w_, mm0_b_, mm2_w_, mm2_b_;
+     std::vector<Layer> layers_;

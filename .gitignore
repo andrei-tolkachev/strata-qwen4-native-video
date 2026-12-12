@@ -1,0 +1,19 @@
+# All downloads, builds, virtual environments, run profiles and media are local.
+.work/
+.venv/
+__pycache__/
+.pytest_cache/
+*.pyc
+*.log
+*.gguf
+*.bin
+*.safetensors
+*.mp4
+*.mkv
+*.webm
+*.tar*
+*.zip
+*.env
+.env*
+*.json
+!/files.json

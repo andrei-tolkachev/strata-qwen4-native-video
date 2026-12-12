@@ -1,0 +1,194 @@
+{
+  "engine/include/strata/core/video_prefill.hpp": {
+    "after": "1556d0a52d69b68269a1611046c110524ded76a6f3d935fd5573f4e47a9a5492",
+    "before": null
+  },
+  "engine/src/program/generate.cpp": {
+    "after": "8bbcd4a7519d5d37c81e974a1e92614160e847dc26696ff656addb99b1609184",
+    "before": "4524659970fda39645c8cf8daae1d8ac2a7c8f0730c1999d6b5bc461dadd3db9"
+  },
+  "engine/tests/q4lite/q4_video_prefill_probe.cpp": {
+    "after": "1c9fe625119b1cefcdee4dc8d5d4246bbee02278a6af5d609f4a1a2d4894badb",
+    "before": null
+  },
+  "terminal/serve/frontend.py": {
+    "after": "82766048908ea270dde280309f956edbbdc770835258da7d0fb716060a36583c",
+    "before": "86c1483345a71ad2f599f37ac74ef951f19b8ef9be496c7e5ec0f209df562a21"
+  },
+  "terminal/serve/responses.py": {
+    "after": "3e6825a594a88a3bb5f805e96712b753589cb663275cc7a3ddca52484443222f",
+    "before": "581b23a8b0a51b4073414c7e520d350eccc30412dfdd17c961a70557d9fef258"
+  },
+  "terminal/serve/server.py": {
+    "after": "692adaf7d36e66e4c4bad70eafc736260759b39ffac70819c60a4e681c8fb63a",
+    "before": "3559e37576da8673cf409883c93104aff7f7448d03d005bec919cb1482bc6474"
+  },
+  "terminal/serve/server_parts/openai_api.py": {
+    "after": "7fa94ddfd989fa7963f322538cd3d0527ba97d6a4f10584b392d612c0ab2a905",
+    "before": "a364629271e3d1d8e9dc4d2dd2f4e162084e9349e3cf54d1023c03d2369479fc"
+  },
+  "terminal/serve/test_video_v1.py": {
+    "after": "c2d047b1a099580a293d42a9a7ac5edab117bc7fb2b8dea4e0b7feac36aabdfd",
+    "before": null
+  },
+  "terminal/serve/test_video_v10.py": {
+    "after": "ae8244b018914846131f5077a0ff6d5512f7404bfd92f54b58cfc41173ddb927",
+    "before": null
+  },
+  "terminal/serve/test_video_v12.py": {
+    "after": "542add28f655b386d6c40cdbd4659920bcbc9e47c57948efa8fbd35235687c71",
+    "before": null
+  },
+  "terminal/serve/test_video_v2.py": {
+    "after": "5408d54a6e9deda68824483c5bc39e802efc557bbbc6143d5f85ed97079e2435",
+    "before": null
+  },
+  "terminal/serve/test_video_v3.py": {
+    "after": "39b83cad2b0ff03336c5dfc5fbc93dece9be050da6b1280891ae01fa5dec3b7c",
+    "before": null
+  },
+  "terminal/serve/test_video_v4.py": {
+    "after": "d0be6db55744c973a73ba137b6e7ec040fcf884ba6394594110fe5f9ed51b7e1",
+    "before": null
+  },
+  "terminal/serve/test_video_v5.py": {
+    "after": "57e675ef0f869b19830ccc61d31f0bda03292febf083229b0a686e7fdce84659",
+    "before": null
+  },
+  "terminal/serve/test_video_v6.py": {
+    "after": "5428e3ca33a70549b29fc1703f6271399b790b0f385792d8f986a57a4326a1bb",
+    "before": null
+  },
+  "terminal/serve/test_video_v7.py": {
+    "after": "8d02954d4321611d3e573739d027163034c28c9814c1e57c0d271e50b32ffcab",
+    "before": null
+  },
+  "terminal/serve/test_video_v8.py": {
+    "after": "06ba867561cea14712ff7f7889ffa618092e187911d6f680513eca615e044ce6",
+    "before": null
+  },
+  "terminal/serve/test_video_v9.py": {
+    "after": "2390f97595deadc9eabafe1d52709905944538a2de0591a9e09a7d9280ffd9aa",
+    "before": null
+  },
+  "terminal/serve/video_adaptive.py": {
+    "after": "619478440d30be2ae9645be949b1b4f0c3f51619208cbbdcc222df367ae0e1f5",
+    "before": null
+  },
+  "terminal/serve/video_analysis.py": {
+    "after": "50f4911e6a8854dd5c5fc882ea57ae78edeab51df0b3417138c70fcc3b99c9b0",
+    "before": null
+  },
+  "terminal/serve/video_cache.py": {
+    "after": "70e4c670f3209a73cac5e1bcc4d278b9c44e643f4592b3d569b23dd659c740b2",
+    "before": null
+  },
+  "terminal/serve/video_contract.py": {
+    "after": "e1bb9c0507517c87c8473d4039915f03837866180644698c6bf8d4929702db1a",
+    "before": null
+  },
+  "terminal/serve/video_cpu.py": {
+    "after": "b333fab4eeee89c76eef0fb2e8e66bf5d4ba55964d6b24fb290d70372a933ebc",
+    "before": null
+  },
+  "terminal/serve/video_cuda.py": {
+    "after": "b52662358b11befafe50b71986b5a3d83308b5906ff4cbd48d30d71676023555",
+    "before": null
+  },
+  "terminal/serve/video_decoder.py": {
+    "after": "4d087f7c32a64d5f4858f4661910994cb08a58fc4b3512b0dd281b168d0c1cd2",
+    "before": null
+  },
+  "terminal/serve/video_ffmpeg_io.py": {
+    "after": "d3c58c18313ac9a149f75e68a2d58cc61faef22f3da6902d7fc14a41f2cd2d90",
+    "before": null
+  },
+  "terminal/serve/video_pairs.py": {
+    "after": "0f166b9e4315f005a67c2584553568a58aba29403b9167ce548e05422567c844",
+    "before": null
+  },
+  "terminal/serve/video_performance.py": {
+    "after": "558a7c8fd64d284df773d695dcdeca5321bb9c4d7ba391c35251e79b6d521a0e",
+    "before": null
+  },
+  "terminal/serve/video_prefill.py": {
+    "after": "727b7031bfc5cda30ad5f934b69ab1ab4eebd7b194f7bcb1964e29196653f484",
+    "before": null
+  },
+  "terminal/serve/video_runtime.py": {
+    "after": "5e16dfedf7939841276b15fe282caf196c0458829d8dce8e1741e01b04d24a21",
+    "before": null
+  },
+  "terminal/serve/video_sessions.py": {
+    "after": "746a2ee3fe64d0aae3eef5a0554bcf318a6bdd4ba5a7e1aad257e7f5aadbecc9",
+    "before": null
+  },
+  "terminal/tools/qualify_video_v12.py": {
+    "after": "d1beed771a67021895556e611927a463b02057376d2a1e03221d3021324880a0",
+    "before": null
+  },
+  "terminal/tools/qualify_video_v5.py": {
+    "after": "699e63742864d2a6a01c75e74d7e5e45d1288038b47ca2301e54522707c19e48",
+    "before": null
+  },
+  "terminal/tools/vision/own/CMakeLists.txt": {
+    "after": "ff88eb7957385c3bb5e5e187cafcaa23d0291bbe7f89f013d416352592337c91",
+    "before": "7dae3e14b90c9cdd52b802eeb577a126cdb1bbbf5c330ce73135c498c89188d9"
+  },
+  "terminal/tools/vision/own/image_prep.cpp": {
+    "after": "7cfdb4bd8b7b5e4424890c19531e9812d3d59564a660fd4b8cf84bb9cd98be94",
+    "before": "b97ada223a11156134726edff0477c69af63ae8f6e8a84d070dc353d22a1d803"
+  },
+  "terminal/tools/vision/own/image_prep.h": {
+    "after": "01c0f5316e8a0a771cf390becf5fa6437d15d32c95e88ec3d281588533ae5120",
+    "before": "6e1d02ee1200861ded137c7ab8a8737536f11cda6758bd030d78994c0822d8fd"
+  },
+  "terminal/tools/vision/own/test_video_gpu_budget.cpp": {
+    "after": "b21d637261e5a3712287457c0c77b5fde7cd8484a1f32003912bbb59efb6ba6a",
+    "before": null
+  },
+  "terminal/tools/vision/own/video_cpu_main.cpp": {
+    "after": "7de149db44a00db34edb95d986ee0188a4d9ef20814f52d2a1766f67bf40b17e",
+    "before": null
+  },
+  "terminal/tools/vision/own/video_cuda_main.cpp": {
+    "after": "7513329db050dbffa997027d66b314cb5ee678049b117d4d8534e2cedc511882",
+    "before": null
+  },
+  "terminal/tools/vision/own/video_gpu_budget.h": {
+    "after": "08c2c3be6254ef035a1aae9259b5d9d3760e52310d47b32a4e0bf4fe7dead4bc",
+    "before": null
+  },
+  "terminal/tools/vision/own/video_stream.h": {
+    "after": "134b433b2a246977ead41be56a9d58b3b9fe69fe65dc21e931a3c5bb5440393f",
+    "before": null
+  },
+  "terminal/tools/vision/own/video_v10_wire_probe.cpp": {
+    "after": "663e7fc9831e9e7d9c7450b87468178617c9e62ae2bf0585d7dd3cc24e92179c",
+    "before": null
+  },
+  "terminal/tools/vision/own/vit_cpu.cpp": {
+    "after": "5c355848a89a439b74094348eeccf2e4ae77e6571da09ee9fcf89583e3e45a64",
+    "before": "b97e57af822540b64f719432c70d0ed3227e31d0e37d45644a6358aa2396c2cc"
+  },
+  "terminal/tools/vision/own/vit_cpu.h": {
+    "after": "7920d092b3c5ab45d5f24178c22c293d0167d89aa3645c615469255a56f1533a",
+    "before": "2729a15eb9d35a50e7f6eb06c379d4fc29be6659f59203ffb0d63d6dd6b98d18"
+  },
+  "terminal/tools/vision/own/vit_gpu.cu": {
+    "after": "1ef8c7b94e2ac96b329a1bfcdcb8b21dbf12aa24d1e5734d8bc619f80d2df12b",
+    "before": "bdcc0c450613adabe4702f0d74a7a7ad778f421843d77dd6067477763c1df656"
+  },
+  "terminal/tools/vision/own/vit_gpu.h": {
+    "after": "4d78bfad62c6d8474956912f143c20e255c048214a6bbfc2f7ce20d02aca62e9",
+    "before": "87c3de75803a086bd65ddb55fc9ad3b7eb3ed371bd2db62d659556a9df4ebeac"
+  },
+  "terminal/tools/vision/own/vit_ref.cpp": {
+    "after": "616093ed1be1c354eb64e9a133cb91694bfcf4fbfcc81d10b178b70786ec923e",
+    "before": "6658e4e959b05be60392878c9ceea382d954697e53a846f2baca8e93a2cc3dfe"
+  },
+  "terminal/tools/vision/own/vit_ref.h": {
+    "after": "75829133b4152a972ff1695d369c312fdd153dab194675fda4e0bb1f51d3c424",
+    "before": "bfe53d46d8ed3131f141c9754eec73c246b4262f451f44e143c7bdd9d3bee3df"
+  }
+}
